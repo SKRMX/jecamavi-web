@@ -1,0 +1,88 @@
+#!/bin/bash
+# Installed by the VPS administrator. Fixed applications and branches only.
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/var/lib/jecamavi-deploy
+REPO=https://github.com/SKRMX/jecamavi-web.git
+install -d -m 0700 "$STATE"
+exec 9>"$STATE/lock"
+flock -n 9 || exit 0
+RETRY=0
+if [[ "${1:-}" == "--retry" ]]; then RETRY=1; elif [[ $# -ne 0 ]]; then exit 2; fi
+say(){ printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+if [[ ! -d "$STATE/repository.git" ]]; then
+  git init --bare "$STATE/repository.git"
+  git --git-dir="$STATE/repository.git" remote add origin "$REPO"
+fi
+g(){ git --git-dir="$STATE/repository.git" "$@"; }
+[[ "$(g remote get-url origin)" == "$REPO" ]] || { say "Unexpected origin"; exit 1; }
+g fetch --no-tags origin refs/heads/main:refs/remotes/origin/main refs/heads/feature/control-center:refs/remotes/origin/feature/control-center
+
+health(){
+  local app="$1" port="$2" expected="$3" status
+  for ((i=0;i<30;i++)); do
+    if curl -fsS --max-time 3 "http://127.0.0.1:$port/$expected" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok"' 2>/dev/null; then
+      if [[ "$app" == center ]]; then
+        status=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/users") || status=000
+        [[ "$status" == 403 ]] || { sleep 2; continue; }
+      fi
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+deploy(){
+  local app="$1" branch="$2" path="$3" project="$4" service="$5" port="$6" endpoint="$7" context="$8"
+  local sha old failed container oldimage rollback candidate tmp override
+  [[ -f "$path/docker-compose.yml" ]] || { say "$app: not installed, skipped"; return 0; }
+  local -a compose=(docker compose --project-directory "$path" -p "$project" -f "$path/docker-compose.yml")
+  container=$("${compose[@]}" ps -q "$service") || return 1
+  [[ -n "$container" ]] || { say "$app: no running container, skipped"; return 0; }
+  sha=$(g rev-parse "refs/remotes/origin/$branch^{commit}") || return 1
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  old=$(cat "$STATE/$app.current" 2>/dev/null || true)
+  failed=$(cat "$STATE/$app.failed" 2>/dev/null || true)
+  oldimage=$(docker inspect --format '{{.Image}}' "$container") || return 1
+  [[ "$oldimage" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  local actual
+  actual=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$oldimage") || return 1
+  if [[ "$actual" == "$sha" && "$old" == "$sha" ]]; then say "$app: up to date"; return 0; fi
+  if [[ -n "$old" ]] && ! g merge-base --is-ancestor "$old" "$sha"; then say "$app: non-fast-forward update rejected"; return 1; fi
+  if [[ "$failed" == "$sha" && "$RETRY" == 0 ]]; then say "$app: failed revision held; new commit or --retry required"; return 0; fi
+  tmp=$(mktemp -d "$STATE/build-$app.XXXXXXXX") || return 1
+  override="$STATE/$app.override.yml"
+  rollback="jecamavi-managed-$app:rollback"
+  candidate="jecamavi-managed-$app:$sha"
+  say "$app: building $sha"
+  if ! (g archive "$sha" | tar -x -C "$tmp") || ! docker build --label "org.opencontainers.image.revision=$sha" -t "$candidate" "$tmp/$context"; then
+    rm -rf -- "$tmp"
+    printf '%s\n' "$sha" > "$STATE/$app.failed"
+    say "$app: build failed; running container unchanged"
+    return 1
+  fi
+  rm -rf -- "$tmp"
+  docker image tag "$oldimage" "$rollback" || { say "$app: cannot preserve rollback image"; return 1; }
+  printf 'services:\n  %s:\n    image: %s\n' "$service" "$candidate" > "$override" || return 1
+  if "${compose[@]}" -f "$override" up -d --no-deps --no-build --pull never "$service" && health "$app" "$port" "$endpoint"; then
+    printf '%s\n' "$sha" > "$STATE/$app.current"
+    rm -f "$STATE/$app.failed"
+    say "$app: deployed and healthy $sha"
+    return 0
+  fi
+  say "$app: health check failed; restoring previous image"
+  printf 'services:\n  %s:\n    image: %s\n' "$service" "$rollback" > "$override" || return 1
+  printf '%s\n' "$sha" > "$STATE/$app.failed"
+  if "${compose[@]}" -f "$override" up -d --no-deps --no-build --pull never "$service" && health "$app" "$port" "$endpoint"; then
+    say "$app: rollback healthy"
+  else
+    say "$app: rollback requires manual attention"
+  fi
+  return 1
+}
+# Two independent deployments. No DNS, proxy, DB or other project changes.
+rc=0
+deploy web main /opt/jecamavi-web jecamavi-web web 3690 api/health . || rc=1
+deploy center feature/control-center /opt/jecamavi-center/control-center control-center center 3680 health control-center || rc=1
+exit "$rc"

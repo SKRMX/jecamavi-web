@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Jecamavi GitHub releases
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+Unit=jecamavi-update.service
+[Install]
+WantedBy=timers.target
