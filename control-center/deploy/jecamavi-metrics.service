@@ -1,0 +1,9 @@
+[Unit]
+Description=Jecamavi private aggregate metrics
+After=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/jecamavi-metrics.env
+ExecStart=/usr/bin/python3 /opt/jecamavi-center/control-center/collect_metrics.py
+UMask=0077
+NoNewPrivileges=true

@@ -1,6 +1,7 @@
 FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY server.py ./
+COPY server.py metrics.py ./
 COPY static ./static
 RUN groupadd -g 10001 center && useradd -u 10001 -g center -M -s /usr/sbin/nologin center
 USER 10001:10001

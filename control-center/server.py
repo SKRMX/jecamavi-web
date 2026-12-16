@@ -6,6 +6,9 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit, parse_qs
+from metrics import load_metrics, registrations, parse_date
+from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('JECAMAVI_DATA','/var/lib/jecamavi-admin'))
@@ -83,15 +86,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.static(path[1:],{'/style.css':'text/css','/app.js':'application/javascript','/manifest.webmanifest':'application/manifest+json','/icon.svg':'image/svg+xml'}[path])
         if path=='/':return self.static('index.html' if self.authorized() else 'login.html','text/html; charset=utf-8')
         if not self.authorized():return self.json(403,{'error':'Acceso privado'})
-        if path=='/api/overview':return self.json(200,{'apps':overview(load_sources(self.server.data))})
+        if path=='/api/overview':
+            apps=overview(load_sources(self.server.data))
+            for a in apps:a['external']=load_metrics(self.server.data,a['id'])
+            return self.json(200,{'apps':apps})
+        if path=='/api/growth':
+            q=parse_qs(url.query);app=q.get('app',['all'])[0]
+            days=q.get('days',['30'])[0]
+            if app not in ('all',*APPS) or days not in ('7','30','90'):return self.json(400,{'error':'Filtro inválido'})
+            return self.json(200,registrations(load_sources(self.server.data),app,int(days)))
         if path=='/api/users':
             q=parse_qs(url.query);app=q.get('app',['all'])[0];term=q.get('q',[''])[0].casefold()[:120]
             try:offset=max(0,int(q.get('offset',['0'])[0]))
             except ValueError:offset=0
+            kind=q.get('kind',['all'])[0];days=q.get('days',['all'])[0]
+            if kind not in ('all','paid','unknown','test','professional') or days not in ('all','7','30','90'):return self.json(400,{'error':'Filtro inválido'})
+            end=datetime.now(ZoneInfo('America/Mexico_City')).date()
+            start=end-timedelta(days=int(days)-1) if days!='all' else None
             rows=[]
             for source in load_sources(self.server.data):
                 if app not in ('all',source['id']):continue
                 for user in source['users']:
+                    if kind=='paid' and user.get('plan') not in ('Premium registrado','Pro registrado'):continue
+                    if kind=='unknown' and user.get('plan'):continue
+                    if kind=='test' and not user.get('test'):continue
+                    if kind=='professional' and source['id']!='nerve':continue
+                    d=parse_date(user.get('created_at'))
+                    if start and (not d or not start<=d<=end):continue
                     if term and term not in ' '.join(str(user.get(k) or '') for k in ('name','email','provider')).casefold():continue
                     rows.append(dict(user,app=source['name']))
             rows.sort(key=lambda u:str(u.get('created_at') or ''),reverse=True)
