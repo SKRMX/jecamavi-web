@@ -1,0 +1,30 @@
+[Unit]
+Description=Jecamavi Control Center
+After=network.target
+
+[Service]
+Type=simple
+User=jecamavi-admin
+Group=jecamavi-admin
+WorkingDirectory=/opt/jecamavi-admin
+EnvironmentFile=/etc/jecamavi-admin.env
+Environment=JECAMAVI_DATA=/var/lib/jecamavi-admin
+ExecStart=/usr/bin/python3 /opt/jecamavi-admin/server.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadOnlyPaths=/var/lib/jecamavi-admin
+
+[Install]
+WantedBy=multi-user.target
