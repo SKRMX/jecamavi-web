@@ -1,0 +1,7 @@
+import React from "react";
+import {registerRoot, Composition, useCurrentFrame, AbsoluteFill} from "remotion";
+import {ProductScene, ProductId} from "./ProductMotion";
+const ids:ProductId[]=["folio","nerve","roadflow","rewindrive","apordia","pulso"];
+const Scene=({id}:{id:ProductId})=><AbsoluteFill><ProductScene id={id} progress={useCurrentFrame()/144}/></AbsoluteFill>;
+const Root=()=> <>{ids.map(id=><Composition key={id} id={id} component={Scene} defaultProps={{id}} durationInFrames={144} fps={24} width={640} height={360}/>)}</>;
+registerRoot(Root);
