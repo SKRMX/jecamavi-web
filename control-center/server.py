@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Jecamavi private administration panel. Python 3.10+, standard library only."""
-import base64, hashlib, hmac, json, os, secrets, threading, time
+import hashlib, hmac, json, os, secrets, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,14 +9,14 @@ from urllib.parse import urlsplit, parse_qs
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('JECAMAVI_DATA','/var/lib/jecamavi-admin'))
-APPS={'folio':'Folio','nerve':'NERVE Health Systems','roadflow':'RoadFlow','rewindrive':'Rewindrive','apordia':'Apordia','pulso':'Pulso Club'}
+APPS={'folio':'Folio','nerve':'NERVE Health Systems','roadflow':'RoadFlow','rewindrive':'Rewindrive','apordia':'Apordia','pulso':'Pulso Club','cunning':'Cunning Clothes','sticki':'Sticki'}
 COOKIE='__Host-jecamavi-admin'
 DURATION=8*3600
-LOCK=threading.Lock(); ATTEMPTS=[]
+LOCK=threading.Lock(); ATTEMPTS=[]; SESSIONS={}
 
 def password_hash(password, salt=None):
     salt=salt or secrets.token_bytes(16)
-    digest=hashlib.scrypt(password.encode(),salt=salt,n=16384,r=8,p=1,dklen=32)
+    digest=hashlib.pbkdf2_hmac('sha256',password.encode(),salt,600000,dklen=32)
     return salt.hex()+':'+digest.hex()
 
 def verify_password(password, stored):
@@ -50,10 +50,11 @@ def load_sources(data=DATA):
             base['status']='Conectado' if (datetime.now(timezone.utc)-updated).total_seconds()<900 else 'Datos anteriores'
             # Explicit administrative account fields only. NERVE must have a doctor/clinic/admin role.
             for u in payload.get('users',[]):
-                if key=='nerve' and u.get('role') not in ('doctor','clinic','staff','admin'):continue
+                if key=='nerve' and u.get('role') not in ('doctor','clinic','staff','admin','receptionist','superadmin'):continue
                 row={k:u.get(k) for k in ('name','email','provider','created_at','plan','role','test')}
                 base['users'].append(row)
-        except (OSError,ValueError,TypeError,AttributeError,KeyError): pass
+        except (OSError,ValueError,TypeError,AttributeError,KeyError):
+            base={'id':key,'name':name,'status':'Pendiente de conectar','updated_at':None,'accounts':None,'subscriptions':None,'downloads':None,'revenue_mxn':None,'users':[],'source':None}
         result.append(base)
     return result
 
@@ -71,7 +72,8 @@ class Handler(BaseHTTPRequestHandler):
     def json(self,status,body,cookie=None):self.send_body(status,json.dumps(body,ensure_ascii=False).encode(),'application/json; charset=utf-8',cookie)
     def authorized(self):
         try:
-            jar=SimpleCookie();jar.load(self.headers.get('Cookie',''));return valid(jar[COOKIE].value,self.server.secret)
+            jar=SimpleCookie();jar.load(self.headers.get('Cookie',''));token=jar[COOKIE].value
+            with LOCK:return token in SESSIONS and valid(token,self.server.secret)
         except (KeyError,ValueError):return False
     def static(self,name,typ):self.send_body(200,(ROOT/'static'/name).read_bytes(),typ)
     def do_GET(self):
@@ -98,32 +100,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # Only requests initiated by this origin. Never trust client-provided forwarded headers.
         if self.headers.get('Origin')!=self.server.origin:return self.json(403,{'error':'Origen no autorizado'})
-        if self.path=='/api/logout':return self.json(200,{'ok':True},COOKIE+'=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict')
+        if self.path=='/api/logout':
+            jar=SimpleCookie();jar.load(self.headers.get('Cookie',''))
+            with LOCK:
+                if COOKIE in jar:SESSIONS.pop(jar[COOKIE].value,None)
+            return self.json(200,{'ok':True},COOKIE+'=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict')
         if self.path!='/api/login':return self.json(404,{'error':'No encontrado'})
         try:
             size=int(self.headers.get('Content-Length','0'))
             if not 0<size<=4096:return self.json(400,{'error':'Solicitud inválida'})
-            p=json.loads(self.rfile.read(size));password=p.get('password','')
-            if not isinstance(password,str) or len(password)>256:raise ValueError()
+            p=json.loads(self.rfile.read(size));password=p.get('password','');username=p.get('username','')
+            if not isinstance(password,str) or len(password)>256 or not isinstance(username,str) or len(username)>128:raise ValueError()
         except (ValueError,TypeError,AttributeError):return self.json(400,{'error':'Solicitud inválida'})
         with LOCK:
             now=time.time();ATTEMPTS[:]=[v for v in ATTEMPTS if now-v<300]
             if len(ATTEMPTS)>=10:return self.json(429,{'error':'Demasiados intentos. Intenta más tarde.'})
             ATTEMPTS.append(now)
-        if not verify_password(password,self.server.password_hash):return self.json(401,{'error':'Credenciales incorrectas'})
+        password_ok=verify_password(password,self.server.password_hash)
+        if not hmac.compare_digest(username.encode(),self.server.username.encode()) or not password_ok:return self.json(401,{'error':'Credenciales incorrectas'})
         with LOCK:ATTEMPTS.clear()
         token=issue(self.server.secret)
+        with LOCK:
+            for old in list(SESSIONS):
+                if not valid(old,self.server.secret):SESSIONS.pop(old,None)
+            if len(SESSIONS)>=32:SESSIONS.pop(next(iter(SESSIONS)))
+            SESSIONS[token]=True
         return self.json(200,{'ok':True},COOKIE+'='+token+'; Path=/; Max-Age='+str(DURATION)+'; HttpOnly; Secure; SameSite=Strict')
 
 def main():
     import sys,getpass
     if '--configure' in sys.argv:
-        password=getpass.getpass('Contraseña de administrador (mínimo 16 caracteres): ')
-        if len(password)<16 or password!=getpass.getpass('Confirma contraseña: '):raise SystemExit('Contraseña insuficiente o distinta')
+        username=input('Usuario de administración: ').strip()
+        if not username or len(username)>128 or not all(c.isascii() and (c.isalnum() or c in '_.-') for c in username):raise SystemExit('Usuario inválido')
+        password=getpass.getpass('Contraseña de administrador (mínimo 12 caracteres): ')
+        if len(password)<12 or password!=getpass.getpass('Confirma contraseña: '):raise SystemExit('Contraseña insuficiente o distinta')
         dest=Path(sys.argv[sys.argv.index('--configure')+1]);fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'w') as f:f.write('JECAMAVI_PASSWORD_HASH='+password_hash(password)+'\nJECAMAVI_SESSION_SECRET='+secrets.token_hex(32)+'\nJECAMAVI_ORIGIN=https://admin.jecamavi.com\n')
+        with os.fdopen(fd,'w') as f:f.write('JECAMAVI_USERNAME='+username+'\nJECAMAVI_PASSWORD_HASH='+password_hash(password)+'\nJECAMAVI_SESSION_SECRET='+secrets.token_hex(32)+'\nJECAMAVI_ORIGIN=https://admin.jecamavi.com\n')
         print('Configuración privada creada; no se imprimieron credenciales.');return
     stored=os.environ['JECAMAVI_PASSWORD_HASH'];secret=bytes.fromhex(os.environ['JECAMAVI_SESSION_SECRET']);origin=os.environ.get('JECAMAVI_ORIGIN','https://admin.jecamavi.com')
     if len(secret)<32:raise SystemExit('Se requiere una clave de sesión de 32 bytes o más')
-    server=ThreadingHTTPServer(('127.0.0.1',int(os.getenv('JECAMAVI_PORT','3680'))),Handler);server.secret=secret;server.password_hash=stored;server.origin=origin;server.data=DATA;server.serve_forever()
+    server=ThreadingHTTPServer((os.getenv('JECAMAVI_BIND','127.0.0.1'),int(os.getenv('JECAMAVI_PORT','3680'))),Handler);server.secret=secret;server.username=os.environ['JECAMAVI_USERNAME'];server.password_hash=stored;server.origin=origin;server.data=DATA;server.serve_forever()
 if __name__=='__main__':main()

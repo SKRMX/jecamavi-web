@@ -1,0 +1,9 @@
+[Unit]
+Description=Jecamavi read-only account snapshots
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/jecamavi-center/control-center
+EnvironmentFile=-/etc/jecamavi-sources.env
+ExecStart=/usr/bin/python3 /opt/jecamavi-center/control-center/collect_vps.py
+UMask=0077
+NoNewPrivileges=true
